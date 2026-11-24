@@ -3,4 +3,4 @@ numpy
 pillow
 aiohttp
 requests
-blend-modes==2.2.0
+blend-modes
