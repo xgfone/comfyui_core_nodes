@@ -52,10 +52,6 @@ def _image_samples(images):
             raise ValueError("images 必须是 IMAGE 张量、图片批次或图片列表")
 
 
-def _size_label(size):
-    return f"{size / 1048576:.2f}MB" if size >= 1048576 else f"{size / 1024:.2f}KB"
-
-
 class MixlabImageCompressor:
     @classmethod
     def INPUT_TYPES(cls):
@@ -120,7 +116,7 @@ class MixlabImageCompressor:
                 raise ValueError(f"{name} 不能为空列表")
 
         base_output_dir = os.path.abspath(folder_paths.get_output_directory())
-        outputs, infos, ui_images = [], [], []
+        outputs, ui_images = [], []
         for index, sample in enumerate(samples):
             # Match ComfyUI's normal mapping behavior for non-prefix settings.
             options = {
@@ -137,8 +133,6 @@ class MixlabImageCompressor:
             array = np.clip(array * 255.0, 0, 255).astype(np.uint8)
             image = Image.fromarray(array[..., 0] if array.shape[-1] == 1 else array)
 
-            original_buffer = io.BytesIO()
-            image.save(original_buffer, format="PNG")
             factor = float(options["resize_factor"])
             if not 0.1 <= factor <= 1.0:
                 raise ValueError("resize_factor 必须在 0.1 到 1.0 之间")
@@ -154,7 +148,7 @@ class MixlabImageCompressor:
 
             if image_format == "PNG":
                 save_options = {
-                    "optimize": True,
+                    "optimize": False,
                     "compress_level": int(options["compression_level"]),
                 }
             elif image_format == "JPEG":
@@ -170,10 +164,13 @@ class MixlabImageCompressor:
                     "lossless": False,
                     "alpha_quality": int(options["quality"]),
                 }
-            buffer = io.BytesIO()
-            image.save(buffer, format=image_format, **save_options)
+            # Lossy outputs must be decoded to preserve their existing meaning.
+            # PNG is lossless, so return its pixels directly and encode to disk.
+            buffer = None
+            if image_format != "PNG":
+                buffer = io.BytesIO()
+                image.save(buffer, format=image_format, **save_options)
 
-            save_path_str = "File not saved"
             if options["save_image"]:
                 path = str(options["output_path"] or "")
                 output_dir = os.path.abspath(
@@ -181,15 +178,19 @@ class MixlabImageCompressor:
                     if os.path.isabs(path)
                     else os.path.join(base_output_dir, path.strip("/\\") or "compressed")
                 )
+                saved_at = datetime.now()
+                output_dir = os.path.join(output_dir, saved_at.strftime("%Y-%m-%d"))
                 prefix = prefixes[0] if len(prefixes) == 1 else prefixes[index]
                 # Preserve prefix subfolders while keeping the filename itself
                 # separate for ComfyUI's preview endpoint.
-                stem = f"{prefix}{datetime.now():%Y%m%d_%H%M%S_%f}_{index:04d}_{uuid4().hex[:8]}"
+                stem = f"{prefix}{saved_at:%Y%m%d_%H%M%S_%f}_{index:04d}_{uuid4().hex[:8]}"
                 save_path = os.path.join(output_dir, f"{stem}.{image_format.lower()}")
                 os.makedirs(os.path.dirname(save_path), exist_ok=True)
                 with open(save_path, "xb") as file:
-                    file.write(buffer.getvalue())
-                save_path_str = save_path
+                    if image_format == "PNG":
+                        image.save(file, format=image_format, **save_options)
+                    else:
+                        file.write(buffer.getbuffer())
                 try:
                     if (
                         os.path.commonpath([base_output_dir, os.path.abspath(save_path)])
@@ -206,21 +207,22 @@ class MixlabImageCompressor:
                 except ValueError:
                     pass  # An absolute output path can be on another drive.
 
-            buffer.seek(0)
-            with Image.open(buffer) as compressed:
-                decoded = (
-                    np.asarray(
+            if image_format == "PNG":
+                decoded_image = image.convert("RGBA" if image.mode == "RGBA" else "RGB")
+                decoded = np.array(decoded_image, dtype=np.float32)
+                decoded /= 255.0
+            else:
+                buffer.seek(0)
+                with Image.open(buffer) as compressed:
+                    decoded = np.array(
                         compressed.convert("RGBA" if compressed.mode == "RGBA" else "RGB"),
                         dtype=np.float32,
-                    ).copy()
-                    / 255.0
-                )
+                    )
+                decoded /= 255.0
             outputs.append(torch.from_numpy(decoded).unsqueeze(0).to(sample.device))
-            infos.append(
-                f"{save_path_str}: {_size_label(original_buffer.tell())} -> {_size_label(len(buffer.getvalue()))}"
-            )
 
-        result = {"result": ("Compression results:\n\n" + "\n".join(infos), outputs)}
+        # Preserve both socket positions/types for existing workflows.
+        result = {"result": ("Compression info disabled", outputs)}
         if ui_images:
             result["ui"] = {"images": ui_images}
         return result
