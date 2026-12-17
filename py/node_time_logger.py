@@ -151,7 +151,11 @@ def install():
         cached = False
         try:
             if caches is not None:
-                cached = caches.outputs.get(current_item) is not None
+                cache_entry = caches.outputs.get(current_item)
+                # New ComfyUI caches return awaitables; older caches return values.
+                if inspect.isawaitable(cache_entry):
+                    cache_entry = await cache_entry
+                cached = cache_entry is not None
         except Exception:
             cached = False
 
